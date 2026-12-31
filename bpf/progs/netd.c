@@ -113,6 +113,15 @@ DEFINE_BPF_RINGBUF_EXT(packet_trace_ringbuf, PacketTrace, 32 * 1024,
                        AID_ROOT, AID_SYSTEM, 0060, "net_shared", DEFAULT_BPF_PIN_SUBDIR,
                        U, MAXAPI);
 
+// uwuAOSP Background Manager v2: frozen UID map & ingress wake ring buffer.
+DEFINE_BPF_MAP_EXT(uwu_bgm_frozen_uids, HASH, uint32_t, uint8_t, 1024,
+                   AID_ROOT, AID_SYSTEM, 0060, "net_shared", DEFAULT_BPF_PIN_SUBDIR,
+                   U, MAXAPI, 0)
+
+DEFINE_BPF_RINGBUF_EXT(uwu_bgm_wake_ringbuf, uint32_t, 4 * 1024,
+                       AID_ROOT, AID_SYSTEM, 0060, "net_shared", DEFAULT_BPF_PIN_SUBDIR,
+                       U, MAXAPI);
+
 DEFINE_BPF_MAP_RO_NETD(data_saver_enabled_map, ARRAY, uint32_t, bool, 1)
 
 DEFINE_BPF_MAP_NO_NETD_API(local_net_access_map, LPM_TRIE, LocalNetAccessKey, bool, 1000, 25Q2)
@@ -738,6 +747,22 @@ function void do_packet_tracing(const struct __sk_buff* const skb,
     bpf_packet_trace_ringbuf_submit(pkt);
 }
 
+function void do_uwu_bgm_wake(const struct egress_bool egress,
+                              const uint32_t uid,
+                              const struct kver_uint kver) {
+    if (egress.egress || !KVER_IS_AT_LEAST(kver, 5, 10) || uid < 10000) return;
+
+    uint8_t* frozen = bpf_uwu_bgm_frozen_uids_lookup_elem(&uid);
+    if (!frozen || !*frozen) return;
+
+    // One-shot wake: remove immediately to avoid flooding ringbuf on burst traffic.
+    bpf_uwu_bgm_frozen_uids_delete_elem(&uid);
+    uint32_t* evt = bpf_uwu_bgm_wake_ringbuf_reserve();
+    if (evt == NULL) return;
+    *evt = uid;
+    bpf_uwu_bgm_wake_ringbuf_submit(evt);
+}
+
 function bool skip_owner_match(const SkbIpPacketData* const packet,
                                const struct egress_bool egress) {
     if (packet->ip_version == 0) return false;
@@ -942,6 +967,9 @@ function int bpf_traffic_account(struct __sk_buff* skb,
     if (!selectedMap) return PASS;  // cannot happen, needed to keep bpf verifier happy
 
     do_packet_tracing(skb, &packet_data, egress, statsUid, tag, kver);
+    if (match == PASS) {
+        do_uwu_bgm_wake(egress, statsUid, kver);
+    }
     update_stats_with_config(*selectedMap, skb, &key, egress, kver, ACCOUNT);
     update_app_uid_stats_map(skb, &statsUid, egress, kver, ACCOUNT);
 
